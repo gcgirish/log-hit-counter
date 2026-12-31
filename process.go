@@ -46,7 +46,8 @@ func process(fn string, nw int, cs int) error {
 
 			for len(ch.payloads) < cs && scanner.Scan() {
 				pl := getPayload()
-				pl.data = scanner.Bytes()
+				pl.data = pl.data[:0]
+				pl.data = append(pl.data[:0], scanner.Bytes()...)
 				ch.payloads = append(ch.payloads, pl)
 			}
 

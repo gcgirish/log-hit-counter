@@ -104,11 +104,11 @@ func ComputeResult() Result {
 
 	// Sort the Path stats. Top 20 by hits, and if there is clash, sort by path
 	slices.SortFunc(pathStats, func(a, b PathStats) int {
-		res := cmp.Compare(a.Count, b.Count)
+		res := cmp.Compare(b.Count, a.Count)
 		if res != 0 {
 			return res
 		}
-		return strings.Compare(a.Path, b.Path)
+		return strings.Compare(b.Path, a.Path)
 	})
 
 	// Truncate to 20 top entries
