@@ -29,9 +29,9 @@ func process(fn string, nw int, cs int) error {
 						malformedLines.Add(1)
 					} else {
 						validLines.Add(1)
+						UpdatePathStats(path, int(latency))
 					}
 					totalLines.Add(1)
-					UpdatePathStats(path, int(latency))
 					releasePayload(v)
 				}
 				releaseChunk(ch)
