@@ -3,14 +3,12 @@ package main
 import (
 	"cmp"
 	"fmt"
-	"net"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/cuberat-go/percentiles"
 )
 
 var rfc3986PathRe = regexp.MustCompile(`^(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)+$`)
@@ -24,7 +22,7 @@ func normalizePath(path string) (string, error) {
 	out := make([]string, 0)
 	for _, v := range subPath {
 		if v != "" {
-			if _, err := strconv.ParseInt(v, 10, 32); err == nil {
+			if allDigits(v) {
 				out = append(out, "{id}")
 			} else {
 				out = append(out, v)
@@ -32,8 +30,12 @@ func normalizePath(path string) (string, error) {
 		}
 	}
 	res := "/" + strings.Join(out, "/")
-	fmt.Printf("result path: %v\n", res)
 	return res, nil
+}
+
+// allDigits reports whether s is non-empty and only ASCII digits.
+func allDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
 // parseLog validates log format, and returns normalized path and latency
@@ -63,28 +65,32 @@ func parseLog(log string) (string, int64, error) {
 		return "", 0, err
 	}
 
-	// validate http status code
-	val, err := strconv.Atoi(out[3])
-	if err != nil {
-		return "", 0, fmt.Errorf("http status code not an integer")
+	// validate http status code: exactly 3 digits
+	if len(out[3]) != 3 || !allDigits(out[3]) {
+		return "", 0, fmt.Errorf("http status code not 3 digits")
 	}
+	val, _ := strconv.Atoi(out[3])
 	if val < 100 || val > 599 {
 		return "", 0, fmt.Errorf("http status code out of range")
 	}
 
-	// Validate latency format
-	latency, err := time.ParseDuration(out[4])
+	// Validate latency format: whole milliseconds, like "61ms"
+	num, hasMS := strings.CutSuffix(out[4], "ms")
+	if !hasMS || !allDigits(num) {
+		return "", 0, fmt.Errorf("latency not whole milliseconds")
+	}
+	latency, err := strconv.ParseInt(num, 10, 64)
 	if err != nil {
-		return "", 0, fmt.Errorf("not a valid time duration")
+		return "", 0, fmt.Errorf("latency out of range")
 	}
 
-	// validate ip address
-	ip := net.ParseIP(out[5])
-	if ip == nil {
-		return "", 0, fmt.Errorf("invalid ip address")
+	// validate ip address: IPv4 only
+	ip, err := netip.ParseAddr(out[5])
+	if err != nil || !ip.Is4() {
+		return "", 0, fmt.Errorf("invalid ipv4 address")
 	}
 
-	return normalizedPath, latency.Milliseconds(), nil
+	return normalizedPath, latency, nil
 }
 
 func ComputeResult() Result {
@@ -108,7 +114,7 @@ func ComputeResult() Result {
 		if res != 0 {
 			return res
 		}
-		return strings.Compare(b.Path, a.Path)
+		return strings.Compare(a.Path, b.Path)
 	})
 
 	// Truncate to 20 top entries
@@ -116,19 +122,22 @@ func ComputeResult() Result {
 		pathStats = pathStats[:20]
 	}
 
-	p := percentiles.NewStats()
 	for _, v := range pathStats {
 		res.Top = append(res.Top, &v)
 	}
 	for _, v := range res.Top {
-		for _, l := range v.latency {
-			p.Add(float64(l))
-		}
-		pcls := p.Percentiles()
-		v.P50_ms = p.Percentile(50.0)
-		v.P95_ms = pcls[3]
-		v.P99_ms = pcls[4]
+		slices.Sort(v.latency)
+		v.P50_ms = percentile(v.latency, 50)
+		v.P95_ms = percentile(v.latency, 95)
+		v.P99_ms = percentile(v.latency, 99)
 	}
 
 	return res
+}
+
+// percentile uses the nearest-rank method on sorted, non-empty values: the
+// smallest value with at least p% of values at or below it.
+func percentile(sorted []int, p int) float64 {
+	rank := (p*len(sorted) + 99) / 100
+	return float64(sorted[rank-1])
 }
