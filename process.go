@@ -6,10 +6,10 @@ import (
 	"sync"
 )
 
-func process(fn string, nw int, cs int) error {
+func process(fn string, nw int, cs int) (*stats, error) {
 	fileReader, err := os.Open(fn)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer fileReader.Close()
 
@@ -17,26 +17,30 @@ func process(fn string, nw int, cs int) error {
 
 	chunkChan := make(chan *chunk, nw)
 
+	workerStats := make([]*stats, nw)
 	var wg sync.WaitGroup
 	for i := range nw {
+		workerStats[i] = newStats()
 		wg.Add(1)
-		go func(i int) {
+		go func(st *stats) {
 			defer wg.Done()
+			var path []byte // reused for each line's normalized path
 			for ch := range chunkChan {
 				for _, v := range ch.payloads {
-					path, latency, err := parseLog(string(v.data))
-					if err != nil {
-						malformedLines.Add(1)
+					st.lines++
+					var latency int
+					var ok bool
+					path, latency, ok = parseLog(v.data, path)
+					if ok {
+						st.valid++
+						st.add(path, latency)
 					} else {
-						validLines.Add(1)
+						st.malformed++
 					}
-					totalLines.Add(1)
-					UpdatePathStats(path, int(latency))
-					releasePayload(v)
 				}
 				releaseChunk(ch)
 			}
-		}(i)
+		}(workerStats[i])
 	}
 
 	go func() {
@@ -45,10 +49,8 @@ func process(fn string, nw int, cs int) error {
 			ch := getChunk()
 
 			for len(ch.payloads) < cs && scanner.Scan() {
-				pl := getPayload()
-				pl.data = pl.data[:0]
-				pl.data = append(pl.data[:0], scanner.Bytes()...)
-				ch.payloads = append(ch.payloads, pl)
+				pl := ch.nextPayload()
+				pl.data = append(pl.data, scanner.Bytes()...)
 			}
 
 			if len(ch.payloads) == 0 {
@@ -63,8 +65,12 @@ func process(fn string, nw int, cs int) error {
 	wg.Wait()
 
 	if scanner.Err() != nil {
-		return scanner.Err()
+		return nil, scanner.Err()
 	}
 
-	return nil
+	total := workerStats[0]
+	for _, st := range workerStats[1:] {
+		total.merge(st)
+	}
+	return total, nil
 }

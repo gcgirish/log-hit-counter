@@ -2,22 +2,27 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
+	"os"
+	"runtime"
 )
 
 func main() {
-	PathStatsMap = make(map[string]*PathStats)
+	fileName := flag.String("f", "logs.txt", "log file to read")
+	numWorkers := flag.Int("n", runtime.GOMAXPROCS(0), "number of workers")
+	chunkSize := flag.Int("c", 5000, "lines per chunk")
+	flag.Parse()
 
-	if err := process("logs.txt", 5, 5000); err != nil {
-		fmt.Printf("error processing log: %v\n", err)
-	}
-	fmt.Println("done processing..")
-	res := ComputeResult()
-	jsonBytes, err := json.Marshal(res)
+	st, err := process(*fileName, *numWorkers, *chunkSize)
 	if err != nil {
-		fmt.Printf("error parsing to json: %v\n", err)
-		return
+		fmt.Fprintf(os.Stderr, "error processing log: %v\n", err)
+		os.Exit(1)
 	}
-
-	fmt.Printf("result: %v\n", string(jsonBytes))
+	jsonBytes, err := json.Marshal(ComputeResult(st))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error encoding result: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(jsonBytes))
 }

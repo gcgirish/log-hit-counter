@@ -1,134 +1,169 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
-	"fmt"
-	"net"
-	"regexp"
+	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
-
-	"github.com/cuberat-go/percentiles"
 )
 
-var rfc3986PathRe = regexp.MustCompile(`^(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)+$`)
+const topPaths = 20
 
-func normalizePath(path string) (string, error) {
-
-	if !rfc3986PathRe.MatchString(path) {
-		return "", fmt.Errorf("URI path not conformant to RFC3986")
-	}
-	subPath := strings.Split(path, "/")
-	out := make([]string, 0)
-	for _, v := range subPath {
-		if v != "" {
-			if _, err := strconv.ParseInt(v, 10, 32); err == nil {
-				out = append(out, "{id}")
-			} else {
-				out = append(out, v)
-			}
-		}
-	}
-	res := "/" + strings.Join(out, "/")
-	fmt.Printf("result path: %v\n", res)
-	return res, nil
-}
-
-// parseLog validates log format, and returns normalized path and latency
+// parseLog validates one log line. It returns the normalized path, written
+// into dst's backing array to avoid allocating, and the latency in ms.
 // Ex: 2026-12-01T00:00:00Z GET /api/orders/225831/items/5453623 200 61ms 58.39.59.248
-func parseLog(log string) (string, int64, error) {
-	out := strings.Split(log, " ")
+func parseLog(line, dst []byte) ([]byte, int, bool) {
+	dst = dst[:0]
 
-	//validate length of descrete items in the logs
-	if len(out) != 6 {
-		return "", 0, fmt.Errorf("not valid log format")
+	// Exactly 6 space-separated fields.
+	var f [6][]byte
+	n := 0
+	for field := range bytes.SplitSeq(line, []byte{' '}) {
+		if n == len(f) {
+			return dst, 0, false
+		}
+		f[n] = field
+		n++
+	}
+	if n != len(f) {
+		return dst, 0, false
 	}
 
-	// Validate time stamp
-	if _, err := time.Parse(time.RFC3339, out[0]); err != nil {
-		return "", 0, fmt.Errorf("not RFC3339 time: %v", out[0])
+	if _, err := time.Parse(time.RFC3339, string(f[0])); err != nil {
+		return dst, 0, false
 	}
 
-	// Validate HTTP method
-	allowedMethods := []string{"GET", "PUT", "POST", "DELETE", "PATCH"}
-	if !slices.Contains(allowedMethods, out[1]) {
-		return "", 0, fmt.Errorf("not an allowed method: %v", out[1])
+	switch string(f[1]) {
+	case "GET", "PUT", "POST", "DELETE", "PATCH":
+	default:
+		return dst, 0, false
 	}
 
-	// Validate path
-	normalizedPath, err := normalizePath(out[2])
-	if err != nil {
-		return "", 0, err
+	if !validPath(f[2]) {
+		return dst, 0, false
 	}
 
-	// validate http status code
-	val, err := strconv.Atoi(out[3])
-	if err != nil {
-		return "", 0, fmt.Errorf("http status code not an integer")
-	}
-	if val < 100 || val > 599 {
-		return "", 0, fmt.Errorf("http status code out of range")
+	// A 3-digit HTTP status.
+	if status, ok := parseDigits(f[3], 3); !ok || len(f[3]) != 3 || status < 100 || status > 599 {
+		return dst, 0, false
 	}
 
-	// Validate latency format
-	latency, err := time.ParseDuration(out[4])
-	if err != nil {
-		return "", 0, fmt.Errorf("not a valid time duration")
+	// An integer number of milliseconds, like "61ms".
+	num, hasMS := bytes.CutSuffix(f[4], []byte("ms"))
+	latency, ok := parseDigits(num, 9)
+	if !hasMS || !ok {
+		return dst, 0, false
 	}
 
-	// validate ip address
-	ip := net.ParseIP(out[5])
-	if ip == nil {
-		return "", 0, fmt.Errorf("invalid ip address")
+	if !validIPv4(f[5]) {
+		return dst, 0, false
 	}
 
-	return normalizedPath, latency.Milliseconds(), nil
+	return normalizePath(dst, f[2]), latency, true
 }
 
-func ComputeResult() Result {
-	MuMap.RLock()
-	defer MuMap.RUnlock()
-	var res Result
+// validPath reports whether p is an RFC 3986 absolute path: "/" followed by
+// segments of unreserved or sub-delim characters, ':', '@' or %XX escapes.
+func validPath(p []byte) bool {
+	if len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		switch c := p[i]; {
+		case c == '/' || isPathChar(c):
+		case c == '%' && i+2 < len(p) && isHex(p[i+1]) && isHex(p[i+2]):
+			i += 2
+		default:
+			return false
+		}
+	}
+	return true
+}
 
-	res.Lines = int(totalLines.Load())
-	res.DistintPaths = len(PathStatsMap)
-	res.Malformed = int(malformedLines.Load())
-	res.Valid = int(validLines.Load())
+func isPathChar(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' ||
+		strings.IndexByte("-._~!$&'()*+,;=:@", c) >= 0
+}
 
-	pathStats := make([]PathStats, 0)
-	for _, v := range PathStatsMap {
-		pathStats = append(pathStats, *v)
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+// normalizePath appends path to dst with every all-digit segment replaced by
+// "{id}". Empty segments are dropped, so "/a//b/" becomes "/a/b".
+func normalizePath(dst, path []byte) []byte {
+	start := len(dst)
+	for seg := range bytes.SplitSeq(path, []byte{'/'}) {
+		if len(seg) == 0 {
+			continue
+		}
+		dst = append(dst, '/')
+		if _, ok := parseDigits(seg, len(seg)); ok {
+			dst = append(dst, "{id}"...)
+		} else {
+			dst = append(dst, seg...)
+		}
+	}
+	if len(dst) == start {
+		dst = append(dst, '/')
+	}
+	return dst
+}
+
+// parseDigits parses 1 to maxLen ASCII digits. maxLen must keep the value
+// within int range when it is used.
+func parseDigits(b []byte, maxLen int) (int, bool) {
+	if len(b) == 0 || len(b) > maxLen {
+		return 0, false
+	}
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+// validIPv4 accepts dotted-decimal IPv4 without leading zeros, as
+// net.ParseIP does.
+func validIPv4(b []byte) bool {
+	parts := 0
+	for octet := range bytes.SplitSeq(b, []byte{'.'}) {
+		parts++
+		v, ok := parseDigits(octet, 3)
+		if !ok || v > 255 || len(octet) > 1 && octet[0] == '0' {
+			return false
+		}
+	}
+	return parts == 4
+}
+
+func ComputeResult(s *stats) Result {
+	res := Result{
+		Lines:        s.lines,
+		Valid:        s.valid,
+		Malformed:    s.malformed,
+		DistintPaths: len(s.paths),
 	}
 
-	// Sort the Path stats. Top 20 by hits, and if there is clash, sort by path
-	slices.SortFunc(pathStats, func(a, b PathStats) int {
-		res := cmp.Compare(b.Count, a.Count)
-		if res != 0 {
-			return res
-		}
-		return strings.Compare(b.Path, a.Path)
+	// Top 20 by hits; ties are broken by path, ascending.
+	paths := slices.Collect(maps.Keys(s.paths))
+	slices.SortFunc(paths, func(a, b string) int {
+		return cmp.Or(cmp.Compare(s.paths[b].count, s.paths[a].count), strings.Compare(a, b))
 	})
-
-	// Truncate to 20 top entries
-	if len(pathStats) > 20 {
-		pathStats = pathStats[:20]
+	for _, p := range paths[:min(topPaths, len(paths))] {
+		h := s.paths[p]
+		res.Top = append(res.Top, &PathStats{
+			Path:   p,
+			Count:  h.count,
+			P50_ms: h.percentile(50),
+			P95_ms: h.percentile(95),
+			P99_ms: h.percentile(99),
+		})
 	}
-
-	p := percentiles.NewStats()
-	for _, v := range pathStats {
-		res.Top = append(res.Top, &v)
-	}
-	for _, v := range res.Top {
-		for _, l := range v.latency {
-			p.Add(float64(l))
-		}
-		pcls := p.Percentiles()
-		v.P50_ms = p.Percentile(50.0)
-		v.P95_ms = pcls[3]
-		v.P99_ms = pcls[4]
-	}
-
 	return res
 }
